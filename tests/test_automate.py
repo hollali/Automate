@@ -1,4 +1,8 @@
+import io
+import os
+import tempfile
 import unittest
+from contextlib import redirect_stdout
 from unittest.mock import MagicMock, patch
 
 import Automate
@@ -22,10 +26,28 @@ CREDENTIALS = {
     "EMAIL_PASSWORD": "app-password",
 }
 
+RSS_FEED = b"""<?xml version="1.0"?>
+<rss version="2.0"><channel>
+  <item><title>RSS one</title><link>/a</link></item>
+  <item><title>RSS two</title><link>https://example.org/b</link></item>
+  <item><title>RSS three</title><link>/c</link></item>
+</channel></rss>
+"""
 
-def fake_response():
+ATOM_FEED = b"""<?xml version="1.0"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <title>Atom <b>title</b></title>
+    <link rel="self" href="/feed.xml"/>
+    <link rel="alternate" href="https://example.com/story"/>
+  </entry>
+</feed>
+"""
+
+
+def fake_response(content=FAKE_HTML):
     response = MagicMock()
-    response.content = FAKE_HTML
+    response.content = content
     return response
 
 
@@ -153,6 +175,17 @@ class RetryTests(unittest.TestCase):
 
 
 class ConfigTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        patcher = patch.object(
+            Automate,
+            "sent_db_path",
+            return_value=os.path.join(self.temp_dir.name, "sent.sqlite3"),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_loads_environment(self):
         env = dict(
             CREDENTIALS,
@@ -198,6 +231,173 @@ class ConfigTests(unittest.TestCase):
         ):
             self.assertEqual(Automate.main(), 0)
         send.assert_called_once()
+
+
+class FeedParsingTests(unittest.TestCase):
+    def test_parses_rss_and_resolves_relative_links(self):
+        with patch.object(
+            Automate.requests, "get", return_value=fake_response(RSS_FEED)
+        ):
+            stories = Automate.extract_feed_stories(
+                "https://example.com/feed", limit=2
+            )
+        self.assertEqual(
+            stories,
+            [
+                ("RSS one", "https://example.com/a"),
+                ("RSS two", "https://example.org/b"),
+            ],
+        )
+
+    def test_atom_prefers_alternate_link_and_joins_nested_title(self):
+        with patch.object(
+            Automate.requests, "get", return_value=fake_response(ATOM_FEED)
+        ):
+            stories = Automate.extract_feed_stories("https://example.com/feed")
+        self.assertEqual(stories, [("Atom title", "https://example.com/story")])
+
+    def test_zero_limit_skips_fetch(self):
+        with patch.object(Automate.requests, "get") as get:
+            stories = Automate.extract_feed_stories("https://example.com/feed", limit=0)
+        self.assertEqual(stories, [])
+        get.assert_not_called()
+
+
+class AggregationTests(unittest.TestCase):
+    def test_dedups_across_sources_preserving_order(self):
+        stories = [
+            ("HN", "https://example.com/a"),
+            ("Feed", "https://example.com/a"),
+            ("Other", "https://example.com/b"),
+        ]
+        with (
+            patch.dict(
+                Automate.os.environ,
+                {"NEWS_FEEDS": "https://feed.example/rss", "FEED_LIMIT": "5"},
+                clear=True,
+            ),
+            patch.object(Automate, "extract_stories", return_value=[stories[0]]),
+            patch.object(
+                Automate, "extract_feed_stories", return_value=stories[1:]
+            ) as extract_feed,
+        ):
+            result = Automate.extract_all_stories()
+        self.assertEqual(result, [stories[0], stories[2]])
+        extract_feed.assert_called_once_with("https://feed.example/rss", limit=5)
+
+    def test_max_stories_does_not_truncate_before_filtering(self):
+        stories = [
+            ("A", "https://example.com/a"),
+            ("B", "https://example.com/b"),
+        ]
+        with (
+            patch.dict(
+                Automate.os.environ,
+                {"MAX_STORIES": "1", "FEED_LIMIT": "0"},
+                clear=True,
+            ),
+            patch.object(Automate, "extract_stories", return_value=stories),
+            patch.object(Automate, "extract_feed_stories", return_value=[]),
+        ):
+            self.assertEqual(Automate.extract_all_stories(), stories)
+
+
+class FilterTests(unittest.TestCase):
+    def test_include_and_exclude_keywords(self):
+        stories = [
+            ("Python release", "https://example.com/python"),
+            ("Rust release", "https://example.com/rust"),
+        ]
+        self.assertEqual(
+            Automate.filter_stories(stories, include=["python"]), stories[:1]
+        )
+        self.assertEqual(
+            Automate.filter_stories(stories, exclude=["release"]), []
+        )
+
+    def test_unsafe_links_are_not_rendered(self):
+        content = Automate.build_content([("Click", "javascript:alert(1)")])
+        self.assertIn("1:: Click", content)
+        self.assertNotIn("<a ", content)
+        self.assertEqual(Automate.build_text([("Click", "javascript:alert(1)")]), "Tech News Digest\n\n1. Click")
+
+    def test_protocol_relative_links_become_https(self):
+        self.assertEqual(
+            Automate.safe_link("//example.com/x"), "https://example.com/x"
+        )
+        self.assertEqual(Automate.safe_link("https://example.com/x"), "https://example.com/x")
+        self.assertEqual(Automate.safe_link("/relative"), "")
+
+
+class SentDbTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.db_path = os.path.join(self.temp_dir.name, "sent.sqlite3")
+
+    def test_records_and_filters_unsent_stories(self):
+        stories = [
+            ("A", "https://example.com/a"),
+            ("B", "https://example.com/b"),
+        ]
+        Automate.record_sent_stories(self.db_path, stories[:1])
+        self.assertEqual(Automate.filter_unsent_stories(self.db_path, stories), stories[1:])
+
+
+class MainBehaviourTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        patcher = patch.object(
+            Automate,
+            "sent_db_path",
+            return_value=os.path.join(self.temp_dir.name, "sent.sqlite3"),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_dry_run_needs_no_credentials_and_sends_nothing(self):
+        output = io.StringIO()
+        with (
+            patch.dict(Automate.os.environ, {}, clear=True),
+            patch.object(
+                Automate, "extract_all_stories", return_value=EXPECTED_STORIES
+            ),
+            patch.object(Automate, "send_email") as send,
+            patch.object(Automate, "record_sent_stories") as record,
+            redirect_stdout(output),
+        ):
+            self.assertEqual(Automate.main(["--dry-run"]), 0)
+        send.assert_not_called()
+        record.assert_not_called()
+        self.assertIn("1::", output.getvalue())
+
+    def test_rejects_invalid_limit_settings(self):
+        for extra in ({"FEED_LIMIT": "nope"}, {"MAX_STORIES": "-1"}):
+            with patch.dict(Automate.os.environ, dict(CREDENTIALS, **extra), clear=True):
+                self.assertEqual(Automate.main(), 1)
+
+    def test_max_stories_applied_after_keyword_filtering(self):
+        stories = [
+            ("A story", "https://example.net/a"),
+            ("B story", "https://example.net/b"),
+            ("C story", "https://example.net/c"),
+        ]
+        with (
+            patch.dict(
+                Automate.os.environ,
+                dict(CREDENTIALS, INCLUDE_KEYWORDS="b,c"),
+                clear=True,
+            ),
+            patch.object(Automate, "extract_all_stories", return_value=stories),
+            patch.object(Automate, "send_email") as send,
+        ):
+            self.assertEqual(
+                Automate.main(["--max-stories", "1", "--no-dedup-db"]), 0
+            )
+        content = send.call_args.args[1]
+        self.assertIn("B story", content)
+        self.assertNotIn("C story", content)
 
 
 if __name__ == "__main__":

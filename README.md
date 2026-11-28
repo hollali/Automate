@@ -4,9 +4,10 @@
 
 ## What it does
 
-- Fetches Hacker News plus configured tech news RSS feeds with a timeout and a User-Agent.
-- Extracts story titles and links, numbering them without gaps.
-- Escapes titles and URLs, then sends a UTF-8 HTML email over SMTP with STARTTLS.
+- Fetches Hacker News plus configured RSS/Atom feeds with a timeout and a User-Agent.
+- Extracts story titles and links, numbering them without gaps, and de-duplicates by link.
+- Escapes titles and URLs, drops non-HTTP(S) links, and sends a UTF-8 HTML email over SMTP with STARTTLS.
+- Applies keyword filters and optional de-duplication against already-sent links.
 - Retries transient network failures and never sends an empty email.
 - Reads all credentials from environment variables — nothing is stored in source.
 
@@ -49,6 +50,36 @@
     0 8 * * * cd /path/to/Automate && EMAIL_FROM="you@gmail.com" EMAIL_TO="me@example.com" EMAIL_PASSWORD="app_password" ./Automate.py
     ```
 
+## Options and settings
+
+`--dry-run` prints the digest without sending and does not require mail credentials:
+
+```bash
+./Automate.py --dry-run
+./Automate.py --max-stories 20 --feed-limit 5
+./Automate.py --include "python,ai" --exclude "crypto" --plain-text
+```
+
+| Option | Purpose |
+| --- | --- |
+| `--max-stories N` | Limit the final digest (0 means no limit). |
+| `--feed-limit N` | Limit stories taken from each feed (0 skips feeds). |
+| `--include`, `--exclude` | Comma-separated keywords matched against titles and links. |
+| `--plain-text` | Add a plain-text part alongside the HTML body. |
+| `--dry-run` | Print the HTML digest instead of sending it. |
+| `--no-dedup-db` | Ignore the sent-links database. |
+
+Optional environment variables:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `NEWS_FEEDS` | Built-in list | Comma-separated RSS/Atom feed URLs. |
+| `FEED_LIMIT` | `8` | Per-feed limit. |
+| `MAX_STORIES` | `40` | Final digest limit. |
+| `INCLUDE_KEYWORDS`, `EXCLUDE_KEYWORDS` | empty | Comma-separated filters. |
+| `PLAIN_TEXT` | `false` | Set to `1`, `true`, or `yes` to include plain text. |
+| `SENT_DB` | `sent_stories.sqlite3` | SQLite file of already-sent links. |
+
 ## CI/CD
 
 Two GitHub Actions workflows are included:
@@ -64,7 +95,7 @@ To enable the scheduled email, add these repository secrets under **Settings →
 | `EMAIL_TO` | Recipient address(es), comma-separated |
 | `EMAIL_PASSWORD` | Gmail App Password |
 
-GitHub may disable scheduled workflows in repositories with no activity for 60 days.
+GitHub may disable scheduled workflows in repositories with no activity for 60 days. Each run uses a fresh runner, so the scheduled job passes `--no-dedup-db`; de-duplication is only useful when `SENT_DB` persists between runs.
 
 ## License
 
